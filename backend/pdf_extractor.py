@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from uba_engine import detect_uba_columns, parse_uba_ocr_text
 from access_engine import extract_access_via_coordinates, detect_access_columns
-from providus_engine import extract_providus_via_tables
+from providus_engine import extract_providus_right_aligned, extract_providus_via_tables
 from zenith_engine import extract_zenith_via_coordinates
 from wema_engine import extract_wema_via_coordinates
 from sterling_engine import extract_sterling_via_coordinates, detect_sterling_columns
@@ -836,15 +836,19 @@ def extract_transactions(pdf_path: str, bank_identifier: str = "auto", config: d
 
             first_text = ""
             is_searchable = False
+            printed_currency = None
             try:
                 # A) Metadata Extraction (Consolidated)
                 first_page = pdf_pages[0]
                 first_text = first_page.extract_text() or ""
-                metadata.update(parse_statement_metadata(first_text))
+                first_meta = parse_statement_metadata(first_text)
+                metadata.update(first_meta)
+                printed_currency = first_meta.get("currency")
                 
                 if len(pdf_pages) > 1:
                     last_text = pdf_pages[-1].extract_text() or ""
                     last_meta = parse_statement_metadata(last_text)
+                    printed_currency = printed_currency or last_meta.get("currency")
                     for key in ["statement_total_debit", "statement_total_credit", "closing_balance", "opening_balance"]:
                         if last_meta.get(key) is not None:
                             metadata[key] = last_meta[key]
@@ -875,7 +879,8 @@ def extract_transactions(pdf_path: str, bank_identifier: str = "auto", config: d
 
             # C) Auto-Detect Bank (if needed)
             combined_text = first_text  # Always initialize for guard checks below
-            if bank_identifier == "auto":
+            auto_detect = bank_identifier == "auto"
+            if auto_detect:
                 if not combined_text.strip() and is_searchable:
                     # Rare case: first page is blank but searchable exists deeper
                     for p in pdf_pages[1:3]:
@@ -885,6 +890,17 @@ def extract_transactions(pdf_path: str, bank_identifier: str = "auto", config: d
                 if bank_identifier in {"generic", "unknown"} and "uba" in Path(pdf_path).name.lower():
                     bank_identifier = "uba"
                     print("DEBUG: UBA detected from filename hint for scanned/blank text PDF.")
+
+            # The complete Providus grid is more reliable than bank names in the statement text.
+            if auto_detect or bank_identifier == "providus":
+                prov_txns, prov_meta = extract_providus_right_aligned(Path(pdf_path), metadata, max_pages=max_pages)
+                if prov_txns:
+                    if source_only:
+                        if printed_currency:
+                            prov_meta["currency"] = printed_currency
+                        else:
+                            prov_meta.pop("currency", None)
+                    return [{"transactions": normalize_remarks(prov_txns), "metadata": prov_meta}]
 
             # HARD GUARD: GTBank only allowed if positively detected (with 2+ signals OR explicit header name)
             if STRICT_TEMPLATE_MODE and bank_identifier == "gtbank":

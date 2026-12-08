@@ -42,7 +42,7 @@ Analysis exports also include cash-flow, monthly trend, counterparty, recurring-
 - Keystone Bank
 - Zenith Bank
 - GTBank / GTCO, including multi-statement bundles
-- Providus Bank
+- Providus Bank (including right-aligned TXN DATE / VAL DATE statements)
 - Sterling Bank
 - First Bank / FBN
 - Moniepoint

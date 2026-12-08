@@ -14,6 +14,7 @@ from openpyxl.utils import get_column_letter
 
 from excel_generator import clean_for_excel
 from pdf_extractor import extract_transactions
+from providus_engine import RIGHT_ALIGNED_METHOD
 from validation import validate_totals
 
 
@@ -33,6 +34,11 @@ WEMA_RULED = (
     DATE, VALUE_DATE, NARRATION, ("Transaction ID", "reference", "text"), ("Cheque No.", "cheque_number", "text"),
     ("Withdrawals", "debit", "money"), ("Deposits", "credit", "money"), BALANCE,
 )
+PROVIDUS_RIGHT_ALIGNED = (
+    ("TXN DATE", "date", "date"), ("VAL DATE", "value_date", "date"),
+    ("REMARKS", "remarks", "text"), ("DEBIT", "debit", "money"),
+    ("CREDIT", "credit", "money"), ("BALANCE", "balance", "money"),
+)
 CONTROLS = (
     ("Opening balance", "opening_balance"), ("Closing balance", "closing_balance"),
     ("Total debit", "statement_total_debit"), ("Total credit", "statement_total_credit"),
@@ -48,6 +54,8 @@ class ConversionError(Exception):
 
 
 def _columns(metadata, rows):
+    if metadata.get("method") == RIGHT_ALIGNED_METHOD:
+        return PROVIDUS_RIGHT_ALIGNED
     if metadata.get("method") == "wema_summary_cover":
         return WEMA_COVER
     if metadata.get("method") == "wema_ruled":
@@ -126,10 +134,14 @@ def build_statement_workbook(statements):
         rows = statement["transactions"]
         columns = _columns(metadata, rows)
         number_format = "#,##0.000" if metadata.get("method") == "wema_summary_cover" else "#,##0.00"
+        if metadata.get("method") == RIGHT_ALIGNED_METHOD:
+            number_format = "#,##0.00#"
         date_format = "dd-mm-yyyy" if metadata.get("method") == "wema_ruled" else "dd-mmm-yyyy"
         fields = CONTROLS
         if metadata.get("method") == "wema_summary_cover":
             fields = (CONTROLS[2], CONTROLS[3], ("Available balance (summary)", "available_balance"), CONTROLS[1])
+        elif metadata.get("method") == RIGHT_ALIGNED_METHOD:
+            fields = (CONTROLS[0], CONTROLS[2], CONTROLS[3], CONTROLS[1], *CONTROLS[4:])
 
         for label, key in (*SUMMARY, *fields):
             value = metadata.get(key)
@@ -154,7 +166,7 @@ def build_statement_workbook(statements):
 
         for index, (label, field, kind) in enumerate(columns, 1):
             sheet.cell(row_no, index, label).font = bold
-            width = 89 if field == "description" else 39 if field == "reference" else 20
+            width = 89 if field in {"description", "remarks"} else 39 if field == "reference" else 20
             widths[index] = max(widths.get(index, 0), width, len(label) + 2)
         if sheet.freeze_panes is None:
             sheet.freeze_panes = f"A{row_no + 1}"
@@ -178,7 +190,7 @@ def build_statement_workbook(statements):
                     cell.number_format = date_format + (" hh:mm:ss" if kind == "datetime" else "")
                 else:
                     _literal(cell, value)
-                if field == "description":
+                if field in {"description", "remarks"}:
                     cell.alignment = Alignment(wrap_text=True, vertical="top")
                     lines = sum(max(1, math.ceil(len(line) / 78)) for line in str(value).splitlines())
                     if lines > 1:

@@ -13,6 +13,7 @@ from openpyxl import load_workbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 import main
 from statement_conversion import build_statement_workbook, XLSX_MIME
+from tests.test_providus_engine import create_providus_statement
 from tests.test_wema_cover_engine import create_statement
 
 
@@ -48,6 +49,43 @@ class StatementConversionTests(unittest.TestCase):
         self.assertEqual(sheet["C13"].value, "Supplier payment\nAdditional narration")
         self.assertTrue(all(c.fill.patternType is None for row in sheet for c in row))
         workbook.close()
+
+    def test_providus_right_aligned_pdf_keeps_original_grid(self):
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "synthetic-providus.pdf"
+            for bank, printed_currency in (("auto", False), ("providus", True)):
+                with self.subTest(bank=bank):
+                    create_providus_statement(source, printed_currency=printed_currency)
+                    response = self.post_pdf(source, bank=bank)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.headers["x-transaction-count"], "3")
+                    self.assertEqual(response.headers["x-statement-check"], "matched")
+                    workbook = load_workbook(BytesIO(response.content))
+                    try:
+                        self.assertEqual(workbook.sheetnames, ["Transactions"])
+                        rows = list(workbook.active.values)
+                        header = rows.index(("TXN DATE", "VAL DATE", "REMARKS", "DEBIT", "CREDIT", "BALANCE"))
+                        summary = {row[0]: row[1] for row in rows[:header] if row[0] is not None}
+                        self.assertEqual(summary.get("Currency"), "NGN" if printed_currency else None)
+                        self.assertEqual(rows[header + 1], (
+                            datetime(2025, 2, 3), datetime(2025, 2, 4), "Supplier payment\nWrapped reference 000042",
+                            12345678.90, None, 7654321.10,
+                        ))
+                        self.assertEqual(rows[header + 2][3:], (None, 9876543.21, 17530864.31))
+                        self.assertTrue(all(c.fill.patternType is None for row in workbook.active for c in row))
+                    finally:
+                        workbook.close()
+
+    def test_providus_right_aligned_pdf_blocks_unverified_output(self):
+        with TemporaryDirectory() as tmp:
+            for problem in ("broken_balance", "missing_value_date", "wrong_totals"):
+                with self.subTest(problem=problem):
+                    source = Path(tmp) / f"{problem}.pdf"
+                    create_providus_statement(source, **{problem: True})
+                    response = self.post_pdf(source, bank="providus")
+                    self.assertEqual(response.status_code, 422)
+                    self.assertEqual(response.json()["detail"]["code"], "statement_mismatch")
+                    self.assertNotIn("content-disposition", response.headers)
 
     def test_password_required_wrong_then_correct(self):
         with TemporaryDirectory() as tmp:

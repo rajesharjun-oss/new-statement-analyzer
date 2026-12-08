@@ -38,6 +38,7 @@ jobs:
           python tests/test_uba_extraction_quality.py
           python tests/test_wema_engine.py
           python tests/test_zenith_engine.py
+          python -m unittest tests.test_providus_engine tests.test_statement_conversion
           python tests/regression/run_regression.py
 
   frontend:
