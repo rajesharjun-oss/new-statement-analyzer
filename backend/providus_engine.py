@@ -20,6 +20,18 @@ _DATE_TOKEN = re.compile(r"(?:\d{1,2}[-/.](?:[a-zA-Z]{3,9}|\d{1,2})[-/.]\d{2,4}|
 _AMOUNT = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2,3}"
 _AMOUNT_TOKEN = re.compile(rf"(?:{_AMOUNT}|\({_AMOUNT}\))(?:[CD]R)?", re.I)
 _PAGE_LABEL = re.compile(r"page\s+\d+(?:\s*(?:of|/)\s*\d+)?", re.I)
+_NOTICE_MARKERS = (
+    re.compile(r"providus", re.I),
+    re.compile(r"enquir|inquir|contact|call us|customer service|customer care|complaint|support", re.I),
+    re.compile(r"statement|disclaimer|confidential|privacy|computer.generated|discrepanc", re.I),
+)
+_SUMMARY_FIELDS = (
+    ("account_name", re.compile(r"(?:(?:cust(?:omer)?|acc(?:t|ount)?)(?:\.\s*|\s+))?name\s*:?\s*(.+)", re.I)),
+    ("account_number", re.compile(r"acc(?:t|ount)?(?:\.\s*|\s+)(?:no\.?|number)\s*:?\s*(\d{6,20})", re.I)),
+    ("account_type", re.compile(r"acc(?:t|ount)?(?:\.\s*|\s+)type\s*:?\s*(.+)", re.I)),
+)
+_SUMMARY_CONTROL = re.compile(r"(start date|end date|opening bal(?:ance)?\.?|closing bal(?:ance)?\.?)\s*:?\s*(.*)", re.I)
+_CURRENCY_PREFIX = re.compile(r"^(?:NGN|N|\u20a6)\s*", re.I)
 _CENT = Decimal("0.01")
 
 
@@ -57,6 +69,63 @@ def _amount(token):
     return -abs(value) if negative else value
 
 
+def _compact_summary(page, lines):
+    """Read the labeled two-column summary only when its statement dates are present."""
+    fields = {}
+    controls = {}
+    for line in lines:
+        left = " ".join(word[4] for word in line if word[0] < page.rect.width * 0.6)
+        right = " ".join(word[4] for word in line if word[0] >= page.rect.width * 0.6)
+        for field, pattern in _SUMMARY_FIELDS:
+            match = pattern.fullmatch(left)
+            if match:
+                fields[field] = match[1].strip()
+                break
+        match = _SUMMARY_CONTROL.fullmatch(right)
+        if match:
+            controls[match[1].lower().split()[0]] = match[2].strip()
+
+    start = controls.get("start", "")
+    end = controls.get("end", "")
+    if not _date(start) or not _date(end):
+        return {}
+    fields["statement_period"] = f"{start} to {end}"
+    for bound in ("opening", "closing"):
+        token = _CURRENCY_PREFIX.sub("", controls.get(bound, ""))
+        if _AMOUNT_TOKEN.fullmatch(token):
+            fields[f"{bound}_balance"] = _amount(token)
+    return fields
+
+
+def _terminal_notice(page, lines, first_page, remarks_start):
+    """Require recognizable notice text and rule out visible or scanned ledger content."""
+    if not lines:
+        return False
+    words = [word for line in lines for word in line]
+    text = " ".join(word[4] for word in words)
+    if not all(pattern.search(text) for pattern in _NOTICE_MARKERS):
+        return False
+
+    # This notice variant has header/footer content but no marks in the ledger area.
+    top, bottom = page.rect.height * 0.28, page.rect.height * 0.8
+    if any(
+        (word[3] >= top and word[1] <= bottom)
+        or (word[0] < remarks_start and _DATE_TOKEN.fullmatch(word[4]))
+        or _AMOUNT_TOKEN.fullmatch(_CURRENCY_PREFIX.sub("", word[4]))
+        for word in words
+    ):
+        return False
+    if any(item["rect"].y1 >= top and item["rect"].y0 <= bottom for item in page.get_drawings()):
+        return False
+    first_images = {image["digest"] for image in first_page.get_image_info(hashes=True)}
+    for image in page.get_image_info(hashes=True):
+        box = fitz.Rect(image["bbox"])
+        if (image["digest"] not in first_images or box.get_area() >= page.rect.get_area() * 0.06
+                or (box.y1 >= top and box.y0 <= bottom)):
+            return False
+    return True
+
+
 def _balances_match(rows, metadata):
     opening = metadata.get("opening_balance")
     closing = metadata.get("closing_balance")
@@ -83,11 +152,17 @@ def extract_providus_right_aligned(pdf_path: Path, metadata: Dict[str, Any], max
         header = _right_aligned_header(first_lines)
         if header is None:
             return [], {}
-        _, headings = header
+        header_index, headings = header
 
         for page_index in range(min(len(document), max_pages) if max_pages else len(document)):
             lines = first_lines if page_index == 0 else _lines(document[page_index])
             page_header = header if page_index == 0 else _right_aligned_header(lines)
+            if (page_header is None and page_index == len(document) - 1 and transactions
+                    and _terminal_notice(document[page_index], lines, document[0], headings[4][0] - 1)):
+                printed_summary = _compact_summary(document[0], first_lines[:header_index])
+                if printed_summary.get("closing_balance", metadata.get("closing_balance")) is not None:
+                    metadata = {**metadata, **printed_summary}
+                    continue
             if page_header is not None:
                 index, headings = page_header
                 lines = lines[index + 1:]

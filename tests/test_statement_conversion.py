@@ -18,6 +18,11 @@ from tests.test_wema_cover_engine import create_statement
 
 
 class StatementConversionTests(unittest.TestCase):
+    def setUp(self):
+        buckets = patch.object(main, "request_buckets", {})
+        buckets.start()
+        self.addCleanup(buckets.stop)
+
     def post_pdf(self, path, **fields):
         with TestClient(main.app) as client, redirect_stdout(StringIO()):
             return client.post("/convert", data=fields, files={
@@ -87,6 +92,50 @@ class StatementConversionTests(unittest.TestCase):
                     self.assertEqual(response.json()["detail"]["code"], "statement_mismatch")
                     self.assertNotIn("content-disposition", response.headers)
 
+    def test_providus_final_notice_keeps_all_rows_and_printed_summary(self):
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "synthetic-providus-notice.pdf"
+            create_providus_statement(source, compact_summary=True, extra_page="terminal_notice")
+            for bank in ("auto", "providus"):
+                with self.subTest(bank=bank):
+                    response = self.post_pdf(source, bank=bank)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.headers["x-transaction-count"], "3")
+                    self.assertEqual(response.headers["x-statement-check"], "unavailable")
+                    workbook = load_workbook(BytesIO(response.content))
+                    try:
+                        self.assertEqual(workbook.sheetnames, ["Transactions"])
+                        rows = list(workbook.active.values)
+                        header = rows.index(("TXN DATE", "VAL DATE", "REMARKS", "DEBIT", "CREDIT", "BALANCE"))
+                        summary = {row[0]: row[1] for row in rows[:header] if row[0] is not None}
+                        self.assertEqual(summary, {
+                            "Account name": "SYNTHETIC SERVICES", "Account number": "0000000007",
+                            "Account type": "CURRENT A/C", "Statement period": "01-Feb-2025 to 28-Feb-2025",
+                            "Closing balance": 17530859.26,
+                        })
+                        self.assertEqual([row[2] for row in rows[header + 1:]], [
+                            "Supplier payment\nWrapped reference 000042", "Transfer received", "Account fee",
+                        ])
+                        self.assertTrue(all(c.fill.patternType is None for row in workbook.active for c in row))
+                    finally:
+                        workbook.close()
+
+    def test_providus_notice_does_not_hide_unverified_ledger_content(self):
+        with TemporaryDirectory() as tmp:
+            for variant in (
+                {"extra_page": "blank"}, {"extra_page": "interior_notice"},
+                {"extra_page": "statement_amount"}, {"extra_page": "scanned_rows"}, {"extra_page": "vector_rows"},
+                {"extra_page": "terminal_notice", "printed_closing": False},
+                {"extra_page": "terminal_notice", "broken_balance": True},
+            ):
+                with self.subTest(variant=variant):
+                    source = Path(tmp) / "unverified-providus.pdf"
+                    create_providus_statement(source, compact_summary=True, **variant)
+                    response = self.post_pdf(source, bank="providus")
+                    self.assertEqual(response.status_code, 422)
+                    self.assertEqual(response.json()["detail"]["code"], "statement_mismatch")
+                    self.assertNotIn("content-disposition", response.headers)
+
     def test_password_required_wrong_then_correct(self):
         with TemporaryDirectory() as tmp:
             source = Path(tmp) / "locked.pdf"
@@ -113,6 +162,15 @@ class StatementConversionTests(unittest.TestCase):
             self.assertEqual(client.post("/convert", files={"file": file}, data={"bank": "invalid"}).status_code, 400)
             with patch.object(main, "MAX_UPLOAD_BYTES", 6):
                 self.assertEqual(client.post("/convert", files={"file": file}).status_code, 413)
+
+    def test_converter_rate_limit_still_applies_within_one_client_bucket(self):
+        with TemporaryDirectory() as tmp, patch.object(main, "ANALYZE_RATE_LIMIT", 1):
+            source = Path(tmp) / "example.pdf"
+            create_statement(source)
+            self.assertEqual(self.post_pdf(source).status_code, 200)
+            blocked = self.post_pdf(source)
+            self.assertEqual(blocked.status_code, 429)
+            self.assertGreater(int(blocked.headers["retry-after"]), 0)
 
     def test_reconciliation_analysis_and_report_routes_remain_available(self):
         with TemporaryDirectory() as tmp:
